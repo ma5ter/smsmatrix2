@@ -28,6 +28,7 @@ class MatrixService : Service() {
 		val hsUrl = sp.getString("hsUrl", "").orEmpty()
 		val syncDelay = sp.getString("syncDelay", "12").orEmpty()
 		val syncTimeout = sp.getString("syncTimeout", "30").orEmpty()
+		val encryptRooms = sp.getBoolean("encryptRooms", true)
 		val shouldRestart = intent?.getBooleanExtra("restart", false) == true
 
 		if (botUsername.isEmpty() || botPassword.isEmpty() || username.isEmpty() || hsUrl.isEmpty()) {
@@ -44,7 +45,8 @@ class MatrixService : Service() {
 				botUsername = botUsername,
 				botPassword = botPassword,
 				realUserId = username,
-				deviceName = if (device.isEmpty()) "SmsBridge" else device
+				deviceName = if (device.isEmpty()) "SmsBridge" else device,
+				encryptRooms = encryptRooms
 			)
 		}
 
