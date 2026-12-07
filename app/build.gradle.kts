@@ -93,6 +93,8 @@ dependencies {
 	// Matrix SDK management
 	implementation(libs.matrix.android.sdk2)
 
+	testImplementation(libs.junit)
+
 	debugImplementation(libs.androidx.ui.tooling)
 	debugImplementation(libs.androidx.ui.test.manifest)
 }

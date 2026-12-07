@@ -35,7 +35,6 @@ import org.matrix.android.sdk.api.session.crypto.verification.VerificationTransa
 import org.matrix.android.sdk.api.session.events.model.Event
 import org.matrix.android.sdk.api.session.events.model.EventType
 import org.matrix.android.sdk.api.session.room.Room
-import org.matrix.android.sdk.api.session.room.model.create.CreateRoomParams
 import org.matrix.android.sdk.api.session.room.RoomSummaryQueryParams
 import org.matrix.android.sdk.api.session.room.model.Membership
 import org.matrix.android.sdk.api.session.room.model.RoomSummary
@@ -53,7 +52,8 @@ class MatrixHelper(
 	private val botUsername: String,
 	private val botPassword: String,
 	private val realUserId: String,
-	private val deviceName: String
+	private val deviceName: String,
+	private val encryptRooms: Boolean
 ) : VerificationHandler {
 
 	companion object {
@@ -540,13 +540,7 @@ class MatrixHelper(
 		) {
 			savedRoomId
 		} else {
-			val createParams = CreateRoomParams().apply {
-				name = initialRoomName
-				topic = cleanPhone
-				invitedUserIds.add(realUserId)
-				isDirect = true
-				enableEncryption()
-			}
+			val createParams = buildCreateRoomParams(initialRoomName, cleanPhone, realUserId, encryptRooms)
 			val newRoomId = if (isSystem) {
 				findHealthyDirectRoomId(s, realUserId, excludeRoomId)
 					?: s.roomService().createRoom(createParams)

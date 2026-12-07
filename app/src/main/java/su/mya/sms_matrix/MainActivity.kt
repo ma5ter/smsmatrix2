@@ -46,6 +46,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -112,9 +113,10 @@ class MainActivity : ComponentActivity() {
 						initialHsUrl = sp.getString("hsUrl", "").orEmpty(),
 						initialSyncDelay = sp.getString("syncDelay", "12") ?: "12",
 						initialSyncTimeout = sp.getString("syncTimeout", "30") ?: "30",
-						onSave = { botUser, botPass, user, dev, hs, delay, timeout ->
+						initialEncryptRooms = sp.getBoolean("encryptRooms", true),
+						onSave = { botUser, botPass, user, dev, hs, delay, timeout, encrypt ->
 							sp.edit().putString("botUsername", botUser).putString("botPassword", botPass).putString("username", user).putString("device", dev)
-								.putString("hsUrl", hs).putString("syncDelay", delay).putString("syncTimeout", timeout).apply()
+								.putString("hsUrl", hs).putString("syncDelay", delay).putString("syncTimeout", timeout).putBoolean("encryptRooms", encrypt).apply()
 
 							AppLogger.log("Settings saved", LogLevel.INFO)
 
@@ -175,7 +177,8 @@ fun MainScreen(
 	initialHsUrl: String,
 	initialSyncDelay: String,
 	initialSyncTimeout: String,
-	onSave: (String, String, String, String, String, String, String) -> Unit
+	initialEncryptRooms: Boolean,
+	onSave: (String, String, String, String, String, String, String, Boolean) -> Unit
 ) {
 	val logs by AppLogger.logs.collectAsState()
 	val connectionStatus by AppLogger.connectionStatus.collectAsState()
@@ -207,6 +210,7 @@ fun MainScreen(
 				initialHsUrl = initialHsUrl,
 				initialSyncDelay = initialSyncDelay,
 				initialSyncTimeout = initialSyncTimeout,
+				initialEncryptRooms = initialEncryptRooms,
 				onSave = onSave
 			)
 
@@ -231,7 +235,8 @@ fun SettingsSpoiler(
 	initialHsUrl: String,
 	initialSyncDelay: String,
 	initialSyncTimeout: String,
-	onSave: (String, String, String, String, String, String, String) -> Unit
+	initialEncryptRooms: Boolean,
+	onSave: (String, String, String, String, String, String, String, Boolean) -> Unit
 ) {
 	var expanded by rememberSaveable { mutableStateOf(false) }
 
@@ -242,6 +247,7 @@ fun SettingsSpoiler(
 	var hsUrl by remember { mutableStateOf(initialHsUrl) }
 	var syncDelay by remember { mutableStateOf(initialSyncDelay) }
 	var syncTimeout by remember { mutableStateOf(initialSyncTimeout) }
+	var encryptRooms by remember { mutableStateOf(initialEncryptRooms) }
 
 	val isVerified by VerificationStateBus.isVerified.collectAsState()
 	val arrowRotation by animateFloatAsState(targetValue = if (expanded) 180f else 0f, label = "arrow")
@@ -345,6 +351,15 @@ fun SettingsSpoiler(
 						)
 					}
 
+					Row(
+						modifier = Modifier.fillMaxWidth(),
+						verticalAlignment = Alignment.CenterVertically,
+						horizontalArrangement = Arrangement.SpaceBetween
+					) {
+						Text("Encrypt new rooms")
+						Switch(checked = encryptRooms, onCheckedChange = { encryptRooms = it })
+					}
+
 					OutlinedButton(
 						onClick = { VerificationStateBus.requestVerification() },
 						modifier = Modifier.fillMaxWidth()
@@ -361,7 +376,7 @@ fun SettingsSpoiler(
 
 					Button(
 						onClick = {
-							onSave(botUsername, botPassword, username, device, hsUrl, syncDelay, syncTimeout)
+							onSave(botUsername, botPassword, username, device, hsUrl, syncDelay, syncTimeout, encryptRooms)
 							expanded = false
 						}, modifier = Modifier.fillMaxWidth()
 					) {
