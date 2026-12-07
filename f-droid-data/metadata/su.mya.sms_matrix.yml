@@ -15,7 +15,7 @@ Binaries: https://github.com/ma5ter/smsmatrix2/releases/download/v%v/app-release
 Builds:
   - versionName: 0.3.0
     versionCode: 30
-    commit: 541dd97f59698bd2284e52dc1b6dad27f351c68c
+    commit: 0c078e39d61ab38e1396339e86ee931b74b12fd1
     subdir: app
     gradle:
       - yes
