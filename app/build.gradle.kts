@@ -16,7 +16,7 @@ android {
 		minSdk = 29
 		targetSdk = 37
 		versionCode = 30
-		versionName = "0.3.0"
+		versionName = "0.4.1"
 		testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 		ndk {
 			abiFilters.clear()
@@ -43,7 +43,7 @@ android {
 
 	buildTypes {
 		release {
-			isMinifyEnabled = true
+			isMinifyEnabled = false
 			isShrinkResources = true
 			if (!disableReleaseSigning) {
 				signingConfig = signingConfigs.getByName("release")

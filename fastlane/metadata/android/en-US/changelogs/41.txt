@@ -1,0 +1,1 @@
+Minification deisabled as proved to broken matrix api
