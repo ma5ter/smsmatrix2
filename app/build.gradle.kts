@@ -44,7 +44,7 @@ android {
 	buildTypes {
 		release {
 			isMinifyEnabled = false
-			isShrinkResources = true
+			isShrinkResources = false
 			if (!disableReleaseSigning) {
 				signingConfig = signingConfigs.getByName("release")
 			}
