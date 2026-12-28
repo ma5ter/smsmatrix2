@@ -8,6 +8,8 @@ import android.telephony.SmsManager
 import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import org.matrix.android.sdk.api.session.sync.SyncState
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -76,6 +78,7 @@ class MatrixHelper(
 
 	private var matrix: Matrix? = null
 	private var session: Session? = null
+	private var keepAliveJob: Job? = null
 	private var currentSasTx: SasVerificationTransaction? = null
 
 	private val handledReadyRequestIds = Collections.synchronizedSet(HashSet<String>())
@@ -189,6 +192,19 @@ class MatrixHelper(
 		return phoneNumber
 	}
 
+	private fun keepSyncAlive(activeSession: Session) {
+		keepAliveJob?.cancel()
+		keepAliveJob = scope.launch {
+			while (true) {
+				delay(5_000.milliseconds)
+				val sync = activeSession.syncService()
+				if (sync.getSyncState() is SyncState.Paused) {
+					AppLogger.log("Sync paused by SDK; resuming", LogLevel.INFO)
+					sync.startSync(fromForeground = true)
+				}
+			}
+		}
+	}
 	fun destroy() {
 		try {
 			VerificationStateBus.verificationHandler = null
@@ -201,6 +217,7 @@ class MatrixHelper(
 		} finally {
 			session = null
 			matrix = null
+			keepAliveJob?.cancel()
 			scope.cancel()
 		}
 	}
@@ -405,6 +422,7 @@ class MatrixHelper(
 				checkAndRestoreVerification(newSession)
 				VerificationStateBus.verificationHandler = this@MatrixHelper
 				newSession.syncService().startSync(fromForeground = true)
+				keepSyncAlive(newSession)
 
 				AppLogger.setConnectionStatus(ConnectionStatus.CONNECTED, "Connected: ${newSession.myUserId}")
 				AppLogger.log("Matrix session authenticated and sync started", LogLevel.SUCCESS)
