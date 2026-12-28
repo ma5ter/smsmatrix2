@@ -67,6 +67,7 @@ class MatrixHelper(
 		const val MESSAGE_TYPE_IMAGE: String = MessageType.MSGTYPE_IMAGE
 		const val MESSAGE_TYPE_VIDEO: String = MessageType.MSGTYPE_VIDEO
 		const val MESSAGE_TYPE_NOTICE: String = MessageType.MSGTYPE_NOTICE
+		@Volatile private var sharedMatrix: Matrix? = null
 	}
 
 	private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -373,10 +374,10 @@ class MatrixHelper(
 				val matrixConfiguration = MatrixConfiguration(
 					roomDisplayNameFallbackProvider = SimpleRoomDisplayNameFallbackProvider()
 				)
-				val matrixInstance = Matrix(
+				val matrixInstance = sharedMatrix ?: Matrix(
 					context = context.applicationContext,
 					matrixConfiguration = matrixConfiguration
-				)
+				).also { sharedMatrix = it }
 				matrix = matrixInstance
 
 				val savedDeviceId = roomPrefs.getString(PREF_BOT_DEVICE_ID, null)
