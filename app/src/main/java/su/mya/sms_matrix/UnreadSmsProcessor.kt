@@ -44,6 +44,7 @@ class UnreadSmsProcessor(private val context: Context) {
 				val idCol = cursor.getColumnIndex(Telephony.Sms._ID)
 				val addressCol = cursor.getColumnIndex(Telephony.Sms.ADDRESS)
 				val bodyCol = cursor.getColumnIndex(Telephony.Sms.BODY)
+				val dateCol = cursor.getColumnIndex(Telephony.Sms.DATE)
 
 				while (cursor.moveToNext()) {
 					val id = if (idCol >= 0) cursor.getLong(idCol) else -1L
@@ -52,7 +53,12 @@ class UnreadSmsProcessor(private val context: Context) {
 
 					if (id != -1L && address.isNotBlank() && body.isNotBlank()) {
 						if (!isSmsTracked(id)) {
-							unreadMessages.add(SmsItem(id, address, body))
+							val dateMs = if (dateCol >= 0) cursor.getLong(dateCol) else 0L
+							if (matrixHelper.wasForwarded(address, body, dateMs)) {
+								trackSmsId(id)
+							} else {
+								unreadMessages.add(SmsItem(id, address, body))
+							}
 						}
 					}
 				}

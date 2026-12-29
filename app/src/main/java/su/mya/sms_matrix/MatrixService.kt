@@ -16,9 +16,32 @@ class MatrixService : Service() {
 	private var mx: MatrixHelper? = null
 	private var mms: MMSMonitor? = null
 	private var batteryMonitor: BatteryMonitor? = null
+	private var sentSms: SentSmsMonitor? = null
+
+	private fun readHandoffFile(path: String?): ByteArray? {
+		if (path == null) return null
+		return try {
+			val dir = java.io.File(filesDir, "mms_handoff").canonicalFile
+			val file = java.io.File(path).canonicalFile
+			if (file.parentFile != dir) return null
+			try { file.readBytes() } finally { file.delete() }
+		} catch (t: Throwable) {
+			AppLogger.log("Could not read handed-over photo: ${t.javaClass.simpleName} ${t.message}", LogLevel.ERROR)
+			null
+		}
+	}
+
+	private fun cleanOldHandoffFiles() {
+		val cutoff = System.currentTimeMillis() - 60 * 60 * 1000L
+		java.io.File(filesDir, "mms_handoff").listFiles()?.forEach { if (it.lastModified() < cutoff) it.delete() }
+	}
 
 	override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
 		startForegroundWithNotification()
+		if (mx == null) {
+			AppLogger.log("Build marker: photo-file-3", LogLevel.INFO)
+			cleanOldHandoffFiles()
+		}
 
 		val sp = getSharedPreferences("settings", MODE_PRIVATE)
 		val botUsername = sp.getString("botUsername", "").orEmpty()
@@ -53,6 +76,9 @@ class MatrixService : Service() {
 		if (intent != null && intent.hasExtra("SendSms_phone")) {
 			val phone = intent.getStringExtra("SendSms_phone")
 			val type = intent.getStringExtra("SendSms_type")
+			if (type == MatrixHelper.MESSAGE_TYPE_IMAGE || type == MatrixHelper.MESSAGE_TYPE_VIDEO) {
+				AppLogger.log("Service received photo intent (bridge ready: ${mx != null})", LogLevel.INFO)
+			}
 
 			if (phone != null && type != null && mx != null) {
 				if (type == MatrixHelper.MESSAGE_TYPE_TEXT || type == MatrixHelper.MESSAGE_TYPE_NOTICE) {
@@ -62,10 +88,13 @@ class MatrixService : Service() {
 					}
 				} else if (type == MatrixHelper.MESSAGE_TYPE_IMAGE || type == MatrixHelper.MESSAGE_TYPE_VIDEO) {
 					val body = intent.getByteArrayExtra("SendSms_body")
+						?: readHandoffFile(intent.getStringExtra("SendSms_file"))
 					val fileName = intent.getStringExtra("SendSms_fileName")
 					val contentType = intent.getStringExtra("SendSms_contentType")
 					if (body != null && fileName != null && contentType != null) {
 						mx?.sendFile(phone, body, type, fileName, contentType)
+					} else {
+						AppLogger.log("Photo intent arrived incomplete (data=${body != null})", LogLevel.ERROR)
 					}
 				}
 			}
@@ -82,6 +111,15 @@ class MatrixService : Service() {
 			batteryMonitor = BatteryMonitor(applicationContext).apply {
 				startBatteryMonitoring()
 				AppLogger.log("Battery Monitor active", LogLevel.INFO)
+			}
+		}
+
+		if (sentSms == null) {
+			sentSms = SentSmsMonitor(applicationContext) { address, body ->
+				mx?.mirrorSentSms(address, body)
+			}.apply {
+				start()
+				AppLogger.log("Sent SMS Monitor active", LogLevel.INFO)
 			}
 		}
 
@@ -136,6 +174,8 @@ class MatrixService : Service() {
 		mms = null
 		batteryMonitor?.stopBatteryMonitoring()
 		batteryMonitor = null
+		sentSms?.stop()
+		sentSms = null
 		super.onDestroy()
 	}
 

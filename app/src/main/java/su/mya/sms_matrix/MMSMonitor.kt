@@ -12,8 +12,10 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.ByteArrayOutputStream
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Monitors the system MMS database for newly received multimedia messages.
@@ -24,13 +26,22 @@ class MMSMonitor(
 	private val contentResolver: ContentResolver = context.contentResolver
 	private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 	private var mmsObserver: ContentObserver? = null
-	private var lastMmsCount = 0
+	private val prefs = context.getSharedPreferences("mms_monitor", Context.MODE_PRIVATE)
+	private val processLock = Any()
+	private val retryScheduled = AtomicBoolean(false)
+	private var lastProcessedId = -1L
+	private val loggedIds = HashSet<Long>()
+	private val firstSeenMs = HashMap<Long, Long>()
 
 	companion object {
 		private const val TAG = "MMSMonitor"
 		private val MMS_URI: Uri = Uri.parse("content://mms")
 		private val MMS_INBOX_URI: Uri = Uri.parse("content://mms/inbox")
 		private val MMS_PART_URI: Uri = Uri.parse("content://mms/part")
+		private const val KEY_LAST_ID = "last_processed_id"
+		private const val MMS_TYPE_RETRIEVE_CONF = 132
+		private const val GIVE_UP_AFTER_SEC = 600L
+		private const val SETTLE_MS = 3_000L
 	}
 
 	/**
@@ -38,8 +49,12 @@ class MMSMonitor(
 	 */
 	fun startMMSMonitoring() {
 		try {
-			lastMmsCount = queryCurrentMmsCount()
-			Log.d(TAG, "Init MMSCount = $lastMmsCount")
+			lastProcessedId = prefs.getLong(KEY_LAST_ID, -1L)
+			if (lastProcessedId < 0) {
+				lastProcessedId = currentMaxInboxId()
+				prefs.edit().putLong(KEY_LAST_ID, lastProcessedId).apply()
+			}
+			Log.d(TAG, "Last processed MMS id = $lastProcessedId")
 
 			val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
 				override fun onChange(selfChange: Boolean) {
@@ -51,6 +66,7 @@ class MMSMonitor(
 			}
 			mmsObserver = observer
 			contentResolver.registerContentObserver(MMS_URI, true, observer)
+			scope.launch { processMmsChange() }
 		} catch (e: Exception) {
 			Log.e(TAG, "Failed to start MMS monitoring", e)
 		}
@@ -69,51 +85,85 @@ class MMSMonitor(
 		}
 	}
 
-	private fun queryCurrentMmsCount(): Int {
-		val projection = arrayOf(Telephony.Mms._ID)
-		val selection = "${Telephony.Mms.MESSAGE_BOX} = ${Telephony.Mms.MESSAGE_BOX_INBOX}"
+	private fun currentMaxInboxId(): Long {
 		return try {
-			contentResolver.query(MMS_INBOX_URI, projection, selection, null, null)?.use { cursor ->
-				cursor.count
-			} ?: 0
+			contentResolver.query(
+				MMS_INBOX_URI, arrayOf(Telephony.Mms._ID), null, null, "${Telephony.Mms._ID} DESC LIMIT 1"
+			)?.use { c -> if (c.moveToFirst()) c.getLong(0) else 0L } ?: 0L
 		} catch (e: Exception) {
-			Log.e(TAG, "Failed to query MMS count", e)
-			0
+			Log.e(TAG, "Failed to read newest MMS id", e)
+			0L
 		}
 	}
 
+	/**
+	 * Handles every inbox MMS newer than the last one handled, oldest first. A message whose
+	 * download or parts are not ready yet is retried shortly, and abandoned after ten minutes.
+	 */
 	private fun processMmsChange() {
-		val currentCount = queryCurrentMmsCount()
-		if (currentCount <= lastMmsCount) {
-			return
-		}
-		lastMmsCount = currentCount
-
-		val projection = arrayOf(Telephony.Mms._ID, Telephony.Mms.SUBJECT)
-		val selection = "${Telephony.Mms.MESSAGE_BOX} = ${Telephony.Mms.MESSAGE_BOX_INBOX}"
-		val sortOrder = "${Telephony.Mms.DATE} DESC LIMIT 1"
-
-		try {
-			contentResolver.query(MMS_INBOX_URI, projection, selection, null, sortOrder)?.use { cursor ->
-				if (cursor.moveToFirst()) {
-					val idCol = cursor.getColumnIndexOrThrow(Telephony.Mms._ID)
-					val mmsId = cursor.getInt(idCol)
-					extractAndSendMms(mmsId)
+		synchronized(processLock) {
+			try {
+				var waiting = false
+				val nowMs = System.currentTimeMillis()
+				contentResolver.query(
+					MMS_INBOX_URI,
+					arrayOf(Telephony.Mms._ID, Telephony.Mms.MESSAGE_TYPE, Telephony.Mms.DATE),
+					"${Telephony.Mms._ID} > ?",
+					arrayOf(lastProcessedId.toString()),
+					"${Telephony.Mms._ID} ASC"
+				)?.use { cursor ->
+					while (cursor.moveToNext()) {
+						val id = cursor.getLong(0)
+						val type = cursor.getInt(1)
+						val waitedSec = (nowMs - firstSeenMs.getOrPut(id) { nowMs }) / 1000
+						if (loggedIds.add(id)) {
+							AppLogger.log("New MMS #$id noticed (type=$type)", LogLevel.INFO)
+						}
+						val seenForMs = nowMs - (firstSeenMs[id] ?: nowMs)
+						if (type == MMS_TYPE_RETRIEVE_CONF && seenForMs < SETTLE_MS) {
+							waiting = true
+							break
+						}
+						val handled = type == MMS_TYPE_RETRIEVE_CONF && extractAndSendMms(id.toInt())
+						if (handled) {
+							AppLogger.log("MMS #$id passed to Matrix", LogLevel.SUCCESS)
+						} else if (waitedSec <= GIVE_UP_AFTER_SEC) {
+							waiting = true
+							break
+						} else {
+							AppLogger.log("MMS #$id skipped after 10 minutes (type=$type, nothing to forward)", LogLevel.WARNING)
+						}
+						firstSeenMs.remove(id)
+						lastProcessedId = id
+						prefs.edit().putLong(KEY_LAST_ID, id).apply()
+					}
 				}
+				if (waiting) scheduleRetry()
+			} catch (e: Exception) {
+				Log.e(TAG, "Error processing MMS change", e)
 			}
-		} catch (e: Exception) {
-			Log.e(TAG, "Error processing MMS change", e)
 		}
 	}
 
-	private fun extractAndSendMms(mmsId: Int) {
-		var textMessage = ""
-		var mediaData: ByteArray? = null
-		var fileName = ""
-		var fileMimeType = ""
-		var messageType = MatrixHelper.MESSAGE_TYPE_TEXT
+	private fun scheduleRetry() {
+		if (!retryScheduled.compareAndSet(false, true)) return
+		scope.launch {
+			delay(3_000)
+			retryScheduled.set(false)
+			processMmsChange()
+		}
+	}
 
-		// 1. Query MMS Parts
+	private class MediaItem(val bytes: ByteArray, val name: String, val mime: String, val type: String)
+
+	/**
+	 * Sends the text and every attachment of one MMS to Matrix, each with its own message type.
+	 * Returns true if anything was handed over.
+	 */
+	private fun extractAndSendMms(mmsId: Int): Boolean {
+		var textMessage = ""
+		val media = mutableListOf<MediaItem>()
+
 		val partSelection = "${Telephony.Mms.Part.MSG_ID} = ?"
 		val partArgs = arrayOf(mmsId.toString())
 
@@ -130,28 +180,36 @@ class MMSMonitor(
 
 				if (contentType.equals("text/plain", ignoreCase = true)) {
 					val rawData = readPartBytes(partId)
-					textMessage = if (rawData.isNotEmpty()) {
+					val partText = if (rawData.isNotEmpty()) {
 						String(rawData)
 					} else if (textIndex >= 0) {
 						partCursor.getString(textIndex) ?: ""
 					} else {
 						""
 					}
-					messageType = MatrixHelper.MESSAGE_TYPE_TEXT
+					if (partText.isNotBlank()) {
+						textMessage = if (textMessage.isEmpty()) partText else textMessage + "\n" + partText
+					}
 				} else if (isImageType(contentType) || isVideoType(contentType)) {
-					fileMimeType = contentType
-					fileName = if (partName.isNotEmpty()) partName else "mms_attachment_${partId}"
-					mediaData = readPartBytes(partId)
-					messageType = if (isImageType(contentType)) {
-						MatrixHelper.MESSAGE_TYPE_IMAGE
-					} else {
-						MatrixHelper.MESSAGE_TYPE_VIDEO
+					val bytes = readPartBytes(partId)
+					if (bytes.isNotEmpty()) {
+						media.add(
+							MediaItem(
+								bytes = bytes,
+								name = if (partName.isNotEmpty()) partName else "mms_attachment_${partId}",
+								mime = contentType,
+								type = if (isImageType(contentType)) {
+									MatrixHelper.MESSAGE_TYPE_IMAGE
+								} else {
+									MatrixHelper.MESSAGE_TYPE_VIDEO
+								}
+							)
+						)
 					}
 				}
 			}
 		}
 
-		// 2. Query Sender Address
 		val addressUri = Uri.parse("content://mms/$mmsId/addr")
 		val addrSelection = "${Telephony.Mms.Addr.TYPE} = 137" // PduHeaders.FROM
 		var senderAddress = ""
@@ -164,16 +222,25 @@ class MMSMonitor(
 		}
 
 		if (senderAddress.isBlank()) {
-			return
+			return false
 		}
 
-		// 3. Dispatch to Matrix Bridge
+		for (item in media) {
+			AppLogger.log("Handing photo to service (${item.bytes.size / 1024} KB, ${item.mime})", LogLevel.INFO)
+			try {
+				Utilities.sendMatrix(context, item.bytes, senderAddress, item.type, item.name, item.mime)
+			} catch (t: Throwable) {
+				AppLogger.log("Could not hand photo to service: ${t.javaClass.simpleName} ${t.message}", LogLevel.ERROR)
+			}
+		}
 		if (textMessage.isNotBlank()) {
-			Utilities.sendMatrix(context, textMessage, senderAddress, messageType)
+			Utilities.sendMatrix(context, textMessage, senderAddress, MatrixHelper.MESSAGE_TYPE_TEXT)
 		}
-		if (mediaData != null && mediaData.isNotEmpty()) {
-			Utilities.sendMatrix(context, mediaData, senderAddress, messageType, fileName, fileMimeType)
-		}
+		AppLogger.log(
+			"MMS #$mmsId: ${media.size} attachment(s)" + if (textMessage.isNotBlank()) " and text" else "",
+			LogLevel.INFO
+		)
+		return media.isNotEmpty() || textMessage.isNotBlank()
 	}
 
 	private fun readPartBytes(partId: String): ByteArray {
