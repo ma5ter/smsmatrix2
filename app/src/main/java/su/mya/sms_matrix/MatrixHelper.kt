@@ -1238,14 +1238,10 @@ class MatrixHelper(
 					rememberOutgoing(phoneNumber, body)
 					sendSmsReporting(smsManager, phoneNumber, body, roomId)
 					AppLogger.log("Forwarded Matrix message to SMS ($phoneNumber)", LogLevel.SUCCESS)
-				} else {
-					val mxcUrl = clearContent["url"] as? String
-					val downloadUrl = s.contentUrlResolver().resolveFullSize(mxcUrl) ?: mxcUrl
-					if (!downloadUrl.isNullOrEmpty()) {
-						rememberOutgoing(phoneNumber, downloadUrl)
-						sendSmsReporting(smsManager, phoneNumber, downloadUrl, roomId)
-						AppLogger.log("Forwarded Matrix media URL to SMS ($phoneNumber)", LogLevel.SUCCESS)
-					}
+				} else if (msgType == "m.image" || msgType == "m.video" || msgType == "m.file" || msgType == "m.audio") {
+					// Never text a Matrix download link (it would point at the private server). Say so in the room instead.
+					AppLogger.log("Photo or file from Element not sent: not supported yet", LogLevel.WARNING)
+					sendMessageToRoom(room, "Not sent: photos and files can't be sent to SMS yet. Only text is supported.", MESSAGE_TYPE_NOTICE)
 				}
 			}
 			EventType.STATE_ROOM_MEMBER -> {
