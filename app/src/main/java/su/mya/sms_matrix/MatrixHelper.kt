@@ -1,15 +1,25 @@
 package su.mya.sms_matrix
 
+import android.app.Activity
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.net.Uri
 import android.os.Build
 import android.provider.ContactsContract
+import android.provider.Telephony
+import android.telephony.PhoneNumberUtils
 import android.telephony.SmsManager
 import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import org.matrix.android.sdk.api.session.sync.SyncState
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -42,6 +52,8 @@ import org.matrix.android.sdk.api.session.room.model.message.MessageType
 import java.io.File
 import java.io.FileOutputStream
 import java.util.Collections
+import org.json.JSONObject
+import androidx.core.content.ContextCompat
 import androidx.core.net.toUri
 import androidx.core.content.edit
 import kotlin.time.Duration.Companion.milliseconds
@@ -67,6 +79,16 @@ class MatrixHelper(
 		const val MESSAGE_TYPE_IMAGE: String = MessageType.MSGTYPE_IMAGE
 		const val MESSAGE_TYPE_VIDEO: String = MessageType.MSGTYPE_VIDEO
 		const val MESSAGE_TYPE_NOTICE: String = MessageType.MSGTYPE_NOTICE
+
+		private const val RECENT_OUTGOING_TTL_MS = 120_000L
+		private const val SENT_FROM_PHONE_PREFIX = "Sent from phone: "
+		private const val PENDING_MEDIA_MAX_AGE_MS = 14L * 24 * 60 * 60 * 1000
+		private const val FORWARDED_TTL_MS = 7L * 24 * 60 * 60 * 1000
+		private const val ACTION_SMS_SENT = "su.mya.sms_matrix.SMS_SENT"
+		private const val EXTRA_SMS_ID = "sms_id"
+		private const val EXTRA_SMS_ROOM = "sms_room"
+		private const val EXTRA_SMS_PREVIEW = "sms_preview"
+		@Volatile private var sharedMatrix: Matrix? = null
 	}
 
 	private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -75,12 +97,34 @@ class MatrixHelper(
 
 	private var matrix: Matrix? = null
 	private var session: Session? = null
+	private var keepAliveJob: Job? = null
 	private var currentSasTx: SasVerificationTransaction? = null
 
 	private val handledReadyRequestIds = Collections.synchronizedSet(HashSet<String>())
 	private val deadRoomIds = Collections.synchronizedSet(HashSet<String>())
 	private val pendingMessages = Collections.synchronizedList(mutableListOf<NotSendMesage>())
 	private val processedEventIds = Collections.synchronizedSet(LinkedHashSet<String>())
+
+	private class RecentOutgoing(val phone: String, val body: String, val atMs: Long)
+	private val recentOutgoing = Collections.synchronizedList(mutableListOf<RecentOutgoing>())
+	private val mediaFlushMutex = Mutex()
+	private val loggedWaitingRooms = Collections.synchronizedSet(HashSet<String>())
+	private var smsResultReceiver: BroadcastReceiver? = null
+	private val reportedSmsFailures = Collections.synchronizedSet(HashSet<String>())
+
+	/** One queue and one worker, so texts reach Matrix in the order they arrived. */
+	private val outbox = Channel<NotSendMesage>(Channel.UNLIMITED)
+	private val outboxWorker by lazy {
+		scope.launch {
+			for (item in outbox) {
+				try {
+					if (item.phone == null) drainPending() else deliverToMatrix(item)
+				} catch (t: Throwable) {
+					Log.e(TAG, "Outbox item failed", t)
+				}
+			}
+		}
+	}
 
 	init {
 		login()
@@ -98,14 +142,87 @@ class MatrixHelper(
 			pendingMessages.add(NotSendMesage(phoneNumber, body, type))
 			return
 		}
-		scope.launch {
-			val sent = sendTextMessageDirect(phoneNumber, body, type)
-			if (!sent) {
-				pendingMessages.add(NotSendMesage(phoneNumber, body, type))
+		outboxWorker
+		outbox.trySend(NotSendMesage(phoneNumber, body, type))
+	}
+
+	/** Sends one message, unless an earlier one for the same contact is still waiting. */
+	private suspend fun deliverToMatrix(item: NotSendMesage) {
+		val phone = item.phone
+		val body = item.body
+		val type = item.type
+		if (phone.isNullOrBlank() || body == null || type == null) return
+		val mustWait = synchronized(pendingMessages) {
+			pendingMessages.any { samePhone(it.phone ?: "", phone) }
+		}
+		val sent = !mustWait && sendTextMessageDirect(phone, body, type)
+		if (!sent) {
+			pendingMessages.add(item)
+		} else {
+			if (type == MESSAGE_TYPE_TEXT && !body.startsWith(SENT_FROM_PHONE_PREFIX)) {
+				recordForwarded(phone, body)
+			}
+			AppLogger.log("Forwarded message to Matrix ($phone)", LogLevel.SUCCESS)
+		}
+	}
+
+	private suspend fun drainPending() {
+		val batch = synchronized(pendingMessages) {
+			val list = ArrayList(pendingMessages)
+			pendingMessages.clear()
+			list
+		}
+		for (item in batch) deliverToMatrix(item)
+	}
+
+	/**
+	 * Mirrors a text typed on the phone (seen in the system sent box) into its Matrix room.
+	 * Texts this app just sent on behalf of Matrix are skipped so they do not echo back.
+	 */
+	fun mirrorSentSms(address: String, body: String) {
+		if (consumeRecentOutgoing(address, body)) return
+		sendMessage(address, SENT_FROM_PHONE_PREFIX + body, MESSAGE_TYPE_TEXT)
+	}
+
+	private fun rememberOutgoing(phone: String, body: String) {
+		val now = System.currentTimeMillis()
+		synchronized(recentOutgoing) {
+			recentOutgoing.removeAll { now - it.atMs > RECENT_OUTGOING_TTL_MS }
+			recentOutgoing.add(RecentOutgoing(phone, body, now))
+		}
+	}
+
+	private fun consumeRecentOutgoing(address: String, body: String): Boolean {
+		val now = System.currentTimeMillis()
+		return synchronized(recentOutgoing) {
+			recentOutgoing.removeAll { now - it.atMs > RECENT_OUTGOING_TTL_MS }
+			val match = recentOutgoing.firstOrNull { it.body == body && samePhone(it.phone, address) }
+			if (match == null) {
+				false
 			} else {
-				AppLogger.log("Forwarded message to Matrix ($phoneNumber)", LogLevel.SUCCESS)
+				recentOutgoing.remove(match)
+				true
 			}
 		}
+	}
+
+	/** True when two numbers are the same line written differently (+1615..., 615..., (615) ...). */
+	private fun samePhone(a: String, b: String): Boolean {
+		val da = a.filter { it.isDigit() }
+		val db = b.filter { it.isDigit() }
+		if (da.isEmpty() || db.isEmpty()) return false
+		return if (da.length >= 10 && db.length >= 10) da.takeLast(10) == db.takeLast(10) else da == db
+	}
+
+	/** Prefers an exact existing room key, then any key that is the same number written differently. */
+	private fun canonicalPhone(address: String): String {
+		val clean = address.trim()
+		val known = roomPrefs.all.keys
+			.filter { it.startsWith("phone_") }
+			.map { it.removePrefix("phone_") }
+		return known.firstOrNull { it == clean }
+			?: known.firstOrNull { samePhone(it, clean) }
+			?: if (clean.any { it.isLetter() }) clean else PhoneNumberUtils.normalizeNumber(clean).ifBlank { clean }
 	}
 
 	suspend fun sendTextMessageDirect(phoneNumber: String, body: String, type: String): Boolean {
@@ -113,12 +230,27 @@ class MatrixHelper(
 		if (!s.isOpenable) return false
 		return try {
 			val room = getOrCreateRoomForPhone(s, phoneNumber, type) ?: return false
+			if (!isRealUserJoined(room, phoneNumber)) {
+				Log.d(TAG, "Waiting for the invite to be accepted before sending")
+				return false
+			}
 			sendMessageToRoom(room, body, type)
 			true
 		} catch (t: Throwable) {
 			Log.e(TAG, "Failed to send direct message to $phoneNumber", t)
 			false
 		}
+	}
+
+	/** In a 1:1 room, the bot plus the real user means two joined members. */
+	private fun isRealUserJoined(room: Room, phoneNumber: String): Boolean {
+		if (phoneNumber.equals(SYSTEM_PHONE_NUMBER, ignoreCase = true)) return true
+		val membership = room.membershipService().getRoomMember(realUserId)?.membership
+		val joined = membership == Membership.JOIN
+		if (!joined && loggedWaitingRooms.add(room.roomId)) {
+			AppLogger.log("Waiting for you to join this chat (status: $membership)", LogLevel.INFO)
+		}
+		return joined
 	}
 
 	fun sendFile(
@@ -128,40 +260,233 @@ class MatrixHelper(
 		fileName: String,
 		contentType: String
 	) {
+		AppLogger.log("Photo handed to bridge (${body.size / 1024} KB)", LogLevel.INFO)
 		val s = session
 		if (s == null || !s.isOpenable) {
-			Log.w(TAG, "Session not ready, skipping file $fileName for $phoneNumber")
-			AppLogger.log("Matrix session not ready; MMS media dropped for $phoneNumber", LogLevel.WARNING)
+			Log.w(TAG, "Session not ready, saving file $fileName for $phoneNumber")
+			AppLogger.log("Matrix session not ready; MMS media saved for $phoneNumber", LogLevel.WARNING)
+			savePendingMedia(phoneNumber, body, type, fileName, contentType)
 			return
 		}
 		scope.launch {
 			try {
-				val room = getOrCreateRoomForPhone(s, phoneNumber, type) ?: return@launch
-				val cacheDir = File(context.cacheDir, "mms_uploads").apply { mkdirs() }
-				val cacheFile = File(cacheDir, "${System.currentTimeMillis()}_$fileName")
-				FileOutputStream(cacheFile).use { it.write(body) }
-
-				val attachmentType = if (type == MESSAGE_TYPE_VIDEO) {
-					ContentAttachmentData.Type.VIDEO
-				} else {
-					ContentAttachmentData.Type.IMAGE
+				val room = getOrCreateRoomForPhone(s, phoneNumber, type)
+				if (room == null) {
+					AppLogger.log("Room not ready; MMS media saved for $phoneNumber", LogLevel.WARNING)
+					savePendingMedia(phoneNumber, body, type, fileName, contentType)
+					return@launch
 				}
-				val attachment = ContentAttachmentData(
-					size = body.size.toLong(),
-					mimeType = contentType,
-					name = fileName,
-					queryUri = Uri.fromFile(cacheFile),
-					type = attachmentType
-				)
-				room.sendService().sendMedia(
-					attachment = attachment,
-					compressBeforeSending = false,
-					roomIds = setOf(room.roomId)
-				)
-				AppLogger.log("MMS attachment sent to Matrix for $phoneNumber ($fileName)", LogLevel.SUCCESS)
+				if (!isRealUserJoined(room, phoneNumber)) {
+					AppLogger.log("Waiting for the invite to be accepted; MMS media saved for $phoneNumber", LogLevel.INFO)
+					savePendingMedia(phoneNumber, body, type, fileName, contentType)
+					return@launch
+				}
+				sendMediaToRoom(room, phoneNumber, body, type, fileName, contentType)
 			} catch (t: Throwable) {
 				Log.e(TAG, "Failed to send media to $phoneNumber", t)
 				AppLogger.log("Failed to send MMS attachment to $phoneNumber: ${t.message}", LogLevel.ERROR)
+			}
+		}
+	}
+
+	private suspend fun sendMediaToRoom(
+		room: Room,
+		phoneNumber: String,
+		body: ByteArray,
+		type: String,
+		fileName: String,
+		contentType: String
+	) {
+		val cacheDir = File(context.cacheDir, "mms_uploads").apply { mkdirs() }
+		val cacheFile = File(cacheDir, "${System.currentTimeMillis()}_$fileName")
+		FileOutputStream(cacheFile).use { it.write(body) }
+
+		val attachmentType = if (type == MESSAGE_TYPE_VIDEO) {
+			ContentAttachmentData.Type.VIDEO
+		} else {
+			ContentAttachmentData.Type.IMAGE
+		}
+		val attachment = ContentAttachmentData(
+			size = body.size.toLong(),
+			mimeType = contentType,
+			name = fileName,
+			queryUri = Uri.fromFile(cacheFile),
+			type = attachmentType
+		)
+		room.sendService().sendMedia(
+			attachment = attachment,
+			compressBeforeSending = false,
+			roomIds = setOf(room.roomId)
+		)
+		AppLogger.log("MMS attachment sent to Matrix for $phoneNumber ($fileName)", LogLevel.SUCCESS)
+	}
+
+	private fun ensureSmsResultReceiver() {
+		if (smsResultReceiver != null) return
+		val receiver = object : BroadcastReceiver() {
+			override fun onReceive(c: Context, intent: Intent) {
+				if (resultCode == Activity.RESULT_OK) return
+				val id = intent.getStringExtra(EXTRA_SMS_ID) ?: return
+				if (!reportedSmsFailures.add(id)) return
+				val roomId = intent.getStringExtra(EXTRA_SMS_ROOM) ?: return
+				val preview = intent.getStringExtra(EXTRA_SMS_PREVIEW) ?: ""
+				AppLogger.log("Android reported a text as not sent (code $resultCode)", LogLevel.ERROR)
+				val room = session?.roomService()?.getRoom(roomId) ?: return
+				sendMessageToRoom(room, "Not sent (Android error code $resultCode): $preview", MESSAGE_TYPE_NOTICE)
+			}
+		}
+		ContextCompat.registerReceiver(
+			context, receiver, IntentFilter(ACTION_SMS_SENT), ContextCompat.RECEIVER_NOT_EXPORTED
+		)
+		smsResultReceiver = receiver
+	}
+
+	/** Sends an SMS and tells the Matrix room if Android reports that it failed. */
+	private fun sendSmsReporting(smsManager: SmsManager, phone: String, body: String, roomId: String) {
+		ensureSmsResultReceiver()
+		val parts = smsManager.divideMessage(body)
+		val id = System.nanoTime().toString()
+		val intents = ArrayList<PendingIntent>()
+		for (i in parts.indices) {
+			val intent = Intent(ACTION_SMS_SENT)
+				.setPackage(context.packageName)
+				.putExtra(EXTRA_SMS_ID, id)
+				.putExtra(EXTRA_SMS_ROOM, roomId)
+				.putExtra(EXTRA_SMS_PREVIEW, body.take(60))
+			intents.add(
+				PendingIntent.getBroadcast(
+					context, "$id-$i".hashCode(), intent,
+					PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+				)
+			)
+		}
+		smsManager.sendMultipartTextMessage(phone, null, parts, intents, null)
+		logSmsRecordState(phone, System.currentTimeMillis())
+	}
+
+	/** Diagnostic: how Android recorded an outgoing text (type 2 = sent, 4 = outbox, 5 = failed). */
+	private fun logSmsRecordState(phone: String, sinceMs: Long) {
+		scope.launch(Dispatchers.IO) {
+			delay(15_000.milliseconds)
+			try {
+				context.contentResolver.query(
+					Telephony.Sms.CONTENT_URI,
+					arrayOf(Telephony.Sms.TYPE, Telephony.Sms.STATUS, Telephony.Sms.ADDRESS),
+					"${Telephony.Sms.DATE} >= ? AND ${Telephony.Sms.TYPE} != ?",
+					arrayOf((sinceMs - 5_000).toString(), Telephony.Sms.MESSAGE_TYPE_INBOX.toString()),
+					"${Telephony.Sms.DATE} DESC"
+				)?.use { c ->
+					while (c.moveToNext()) {
+						if (!samePhone(c.getString(2) ?: "", phone)) continue
+						AppLogger.log(
+							"Outgoing SMS record: type=${c.getInt(0)} status=${c.getInt(1)}",
+							LogLevel.INFO
+						)
+						break
+					}
+				}
+			} catch (t: Throwable) {
+				Log.w(TAG, "Could not read SMS record state", t)
+			}
+		}
+	}
+
+	private val forwardedPrefs by lazy { context.getSharedPreferences("forwarded_sms", Context.MODE_PRIVATE) }
+
+	private fun forwardKey(phone: String, body: String): String =
+		"${phone.filter { it.isDigit() }.takeLast(10)}:${body.hashCode()}"
+
+	private fun forwardTimes(key: String): List<Long> =
+		forwardedPrefs.getString(key, "").orEmpty().split(",").mapNotNull { it.toLongOrNull() }
+
+	/** Remembers that a received text already reached Matrix, so a restart does not send it again. */
+	private fun recordForwarded(phone: String, body: String) {
+		val now = System.currentTimeMillis()
+		val key = forwardKey(phone, body)
+		val recent = forwardTimes(key).filter { now - it < FORWARDED_TTL_MS }
+		forwardedPrefs.edit {
+			putString(key, (recent + now).takeLast(5).joinToString(","))
+			if (forwardedPrefs.all.size > 500) {
+				for ((k, v) in forwardedPrefs.all) {
+					val newest = (v as? String)?.split(",")?.mapNotNull { it.toLongOrNull() }?.maxOrNull() ?: 0L
+					if (now - newest >= FORWARDED_TTL_MS) remove(k)
+				}
+			}
+		}
+	}
+
+	/** True if a text with this sender and body was already forwarded around the time it arrived. */
+	fun wasForwarded(phone: String, body: String, smsDateMs: Long): Boolean =
+		forwardTimes(forwardKey(phone, body)).any { kotlin.math.abs(it - smsDateMs) < 10 * 60 * 1000 }
+
+	private fun hasPendingMedia(): Boolean = pendingMediaDir().list()?.isNotEmpty() == true
+
+	private fun pendingMediaDir(): File = File(context.filesDir, "pending_media").apply { mkdirs() }
+
+	/** Keeps media on disk until it can be sent, so it survives an app restart. */
+	private fun savePendingMedia(
+		phone: String,
+		body: ByteArray,
+		type: String,
+		fileName: String,
+		contentType: String
+	) {
+		try {
+			val dir = pendingMediaDir()
+			val id = "${System.currentTimeMillis()}_${(0..9999).random()}"
+			File(dir, "$id.bin").writeBytes(body)
+			File(dir, "$id.json").writeText(
+				JSONObject()
+					.put("phone", phone)
+					.put("type", type)
+					.put("fileName", fileName)
+					.put("contentType", contentType)
+					.toString()
+			)
+		} catch (t: Throwable) {
+			Log.e(TAG, "Failed to save pending media for $phone", t)
+		}
+	}
+
+	/** Sends saved media whose room is ready and joined; drops entries older than two weeks. */
+	private fun flushPendingMedia() {
+		scope.launch {
+			if (!mediaFlushMutex.tryLock()) return@launch
+			try {
+				val s = session ?: return@launch
+				if (!s.isOpenable) return@launch
+				val metaFiles = pendingMediaDir().listFiles { f -> f.extension == "json" }
+					?.sortedBy { it.name } ?: return@launch
+				if (metaFiles.isNotEmpty()) {
+					AppLogger.log("Retrying ${metaFiles.size} saved photo(s)", LogLevel.INFO)
+				}
+				for (metaFile in metaFiles) {
+					val binFile = File(metaFile.parentFile, metaFile.nameWithoutExtension + ".bin")
+					try {
+						val tooOld = System.currentTimeMillis() - metaFile.lastModified() > PENDING_MEDIA_MAX_AGE_MS
+						if (!binFile.exists() || tooOld) {
+							binFile.delete()
+							metaFile.delete()
+							continue
+						}
+						val meta = JSONObject(metaFile.readText())
+						val phone = meta.getString("phone")
+						val type = meta.getString("type")
+						val room = getOrCreateRoomForPhone(s, phone, type) ?: continue
+						if (!isRealUserJoined(room, phone)) continue
+						sendMediaToRoom(
+							room, phone, binFile.readBytes(), type,
+							meta.getString("fileName"), meta.getString("contentType")
+						)
+						binFile.delete()
+						metaFile.delete()
+					} catch (t: Throwable) {
+						Log.e(TAG, "Failed to send pending media ${metaFile.name}", t)
+						AppLogger.log("Saved photo could not be sent yet: ${t.javaClass.simpleName} ${t.message}", LogLevel.ERROR)
+					}
+				}
+			} finally {
+				mediaFlushMutex.unlock()
 			}
 		}
 	}
@@ -188,6 +513,19 @@ class MatrixHelper(
 		return phoneNumber
 	}
 
+	private fun keepSyncAlive(activeSession: Session) {
+		keepAliveJob?.cancel()
+		keepAliveJob = scope.launch {
+			while (true) {
+				delay(5_000.milliseconds)
+				val sync = activeSession.syncService()
+				if (sync.getSyncState() is SyncState.Paused) {
+					AppLogger.log("Sync paused by SDK; resuming", LogLevel.INFO)
+					sync.startSync(fromForeground = true)
+				}
+			}
+		}
+	}
 	fun destroy() {
 		try {
 			VerificationStateBus.verificationHandler = null
@@ -200,6 +538,9 @@ class MatrixHelper(
 		} finally {
 			session = null
 			matrix = null
+			keepAliveJob?.cancel()
+			smsResultReceiver?.let { runCatching { context.unregisterReceiver(it) } }
+			smsResultReceiver = null
 			scope.cancel()
 		}
 	}
@@ -373,10 +714,10 @@ class MatrixHelper(
 				val matrixConfiguration = MatrixConfiguration(
 					roomDisplayNameFallbackProvider = SimpleRoomDisplayNameFallbackProvider()
 				)
-				val matrixInstance = Matrix(
+				val matrixInstance = sharedMatrix ?: Matrix(
 					context = context.applicationContext,
 					matrixConfiguration = matrixConfiguration
-				)
+				).also { sharedMatrix = it }
 				matrix = matrixInstance
 
 				val savedDeviceId = roomPrefs.getString(PREF_BOT_DEVICE_ID, null)
@@ -404,6 +745,7 @@ class MatrixHelper(
 				checkAndRestoreVerification(newSession)
 				VerificationStateBus.verificationHandler = this@MatrixHelper
 				newSession.syncService().startSync(fromForeground = true)
+				keepSyncAlive(newSession)
 
 				AppLogger.setConnectionStatus(ConnectionStatus.CONNECTED, "Connected: ${newSession.myUserId}")
 				AppLogger.log("Matrix session authenticated and sync started", LogLevel.SUCCESS)
@@ -476,7 +818,7 @@ class MatrixHelper(
 						}
 					}
 
-					if (pendingMessages.isNotEmpty()) {
+					if (pendingMessages.isNotEmpty() || hasPendingMedia()) {
 						flushPendingMessages()
 					}
 				}
@@ -496,7 +838,7 @@ class MatrixHelper(
 		type: String,
 		excludeRoomId: String? = null
 	): Room? = roomMutex.withLock {
-		val cleanPhone = phoneNumber.trim()
+		val cleanPhone = canonicalPhone(phoneNumber)
 		val isSystem = cleanPhone.equals(SYSTEM_PHONE_NUMBER, ignoreCase = true)
 
 		val existingRoom = getRoomByPhoneNumber(s, cleanPhone, excludeRoomId)
@@ -812,19 +1154,9 @@ class MatrixHelper(
 	}
 
 	private fun flushPendingMessages() {
-		val queue = synchronized(pendingMessages) {
-			val list = ArrayList(pendingMessages)
-			pendingMessages.clear()
-			list
-		}
-		for (item in queue) {
-			val phone = item.phone
-			val body = item.body
-			val type = item.type
-			if (!phone.isNullOrBlank() && body != null && type != null) {
-				sendMessage(phone, body, type)
-			}
-		}
+		flushPendingMedia()
+		outboxWorker
+		outbox.trySend(NotSendMesage(null, null, null))
 	}
 
 	@Suppress("DEPRECATION")
@@ -903,17 +1235,13 @@ class MatrixHelper(
 				val msgType = clearContent["msgtype"] as? String
 				if (msgType == MESSAGE_TYPE_TEXT) {
 					val body = clearContent["body"] as? String ?: ""
-					val parts = smsManager.divideMessage(body)
-					smsManager.sendMultipartTextMessage(phoneNumber, null, parts, null, null)
+					rememberOutgoing(phoneNumber, body)
+					sendSmsReporting(smsManager, phoneNumber, body, roomId)
 					AppLogger.log("Forwarded Matrix message to SMS ($phoneNumber)", LogLevel.SUCCESS)
-				} else {
-					val mxcUrl = clearContent["url"] as? String
-					val downloadUrl = s.contentUrlResolver().resolveFullSize(mxcUrl) ?: mxcUrl
-					if (!downloadUrl.isNullOrEmpty()) {
-						val parts = smsManager.divideMessage(downloadUrl)
-						smsManager.sendMultipartTextMessage(phoneNumber, null, parts, null, null)
-						AppLogger.log("Forwarded Matrix media URL to SMS ($phoneNumber)", LogLevel.SUCCESS)
-					}
+				} else if (msgType == "m.image" || msgType == "m.video" || msgType == "m.file" || msgType == "m.audio") {
+					// Never text a Matrix download link (it would point at the private server). Say so in the room instead.
+					AppLogger.log("Photo or file from Element not sent: not supported yet", LogLevel.WARNING)
+					sendMessageToRoom(room, "Not sent: photos and files can't be sent to SMS yet. Only text is supported.", MESSAGE_TYPE_NOTICE)
 				}
 			}
 			EventType.STATE_ROOM_MEMBER -> {

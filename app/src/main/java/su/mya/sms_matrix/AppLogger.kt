@@ -3,6 +3,7 @@ package su.mya.sms_matrix
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -46,12 +47,10 @@ object AppLogger {
 	 */
 	fun log(message: String, level: LogLevel = LogLevel.INFO) {
 		val entry = LogEntry(message = message, level = level)
-		val current = _logs.value.toMutableList()
-		current.add(entry)
-		if (current.size > MAX_LOGS) {
-			current.removeAt(0)
+		_logs.update { old ->
+			val next = old + entry
+			if (next.size > MAX_LOGS) next.drop(next.size - MAX_LOGS) else next
 		}
-		_logs.value = current
 	}
 
 	/**
