@@ -225,6 +225,24 @@ class MMSMonitor(
 			return false
 		}
 
+		// A group text lists more than two people (sender, you and at least one more).
+		// Replies from Element can only go to the sender, so every group message is labelled.
+		val people = HashSet<String>()
+		contentResolver.query(addressUri, null, null, null, null)?.use { c ->
+			val idx = c.getColumnIndex(Telephony.Mms.Addr.ADDRESS)
+			while (idx >= 0 && c.moveToNext()) {
+				val addr = c.getString(idx) ?: continue
+				if (addr.isBlank() || addr.contains("insert-address-token")) continue
+				val digits = addr.filter { it.isDigit() }
+				people.add(if (digits.length >= 7) digits.takeLast(10) else addr)
+			}
+		}
+		if (people.size >= 3) {
+			textMessage = "\uD83D\uDC65 Group text (a reply from Element goes only to this person)" +
+				if (textMessage.isNotBlank()) ": $textMessage" else ""
+			AppLogger.log("MMS #$mmsId is a group text (${people.size} people)", LogLevel.INFO)
+		}
+
 		for (item in media) {
 			AppLogger.log("Handing photo to service (${item.bytes.size / 1024} KB, ${item.mime})", LogLevel.INFO)
 			try {
